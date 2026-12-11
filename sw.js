@@ -1,5 +1,5 @@
 // Offline support: answer from the network when possible, fall back to the cache.
-const CACHE = 'luma-v3';
+const CACHE = 'luma-v4';
 const SHELL = ['./', 'index.html', 'style.css', 'js/app.js', 'js/engine.js', 'js/segment.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 
@@ -19,7 +19,8 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     try {
-      const res = await fetch(e.request);
+      // always revalidate with the server so updates arrive on the next open
+      const res = await fetch(e.request, { cache: 'no-cache' });
       if (res.ok && res.type === 'basic' && !url.search) cache.put(e.request, res.clone());
       return res;
     } catch {

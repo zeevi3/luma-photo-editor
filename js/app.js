@@ -11,6 +11,7 @@ const panel = $('#panel');
 const tabsEl = $('#tabs');
 const cropBox = $('#cropBox');
 
+export const VERSION = '4';
 const GEO_KEYS = ['rot90', 'flip', 'straighten', 'aspect', 'crop'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -357,21 +358,29 @@ function makeSlider(s, target = () => params, defaults = DEFAULTS) {
   });
   input.addEventListener('change', commit);
 
-  // Touch: the slider only reacts to a sideways drag, and moves relative to
-  // where the finger started, so tapping or scrolling the list never changes
-  // a value. A vertical move is left to the browser to scroll the panel.
+  // Touch: only a finger that lands on the white thumb can move the value,
+  // and only by dragging sideways. Taps elsewhere on the track do nothing,
+  // and vertical swipes are left to the browser to scroll the panel.
   let g = null;
+  const THUMB = 22; // px, matches the CSS thumb size
   el.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.slider-head') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const r = input.getBoundingClientRect();
+    const t = (target()[s.key] - s.min) / (s.max - s.min);
+    const thumbX = r.left + THUMB / 2 + t * (r.width - THUMB);
+    const thumbY = r.top + r.height / 2;
+    const reach = e.pointerType === 'mouse' ? THUMB / 2 + 4 : THUMB / 2 + 14;
+    if (Math.abs(e.clientX - thumbX) > reach || Math.abs(e.clientY - thumbY) > reach + 4) return;
     g = { id: e.pointerId, x: e.clientX, y: e.clientY, v: target()[s.key], active: false };
+    el.classList.add('grab');
   });
   el.addEventListener('pointermove', (e) => {
     if (!g || e.pointerId !== g.id) return;
     const dx = e.clientX - g.x;
     const dy = e.clientY - g.y;
     if (!g.active) {
-      if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) { g = null; return; }
-      if (Math.abs(dx) < 8) return;
+      if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx) * 1.5) { g = null; el.classList.remove('grab'); return; }
+      if (Math.abs(dx) < 4) return;
       g.active = true;
       g.x = e.clientX;
       el.setPointerCapture(e.pointerId);
@@ -394,7 +403,7 @@ function makeSlider(s, target = () => params, defaults = DEFAULTS) {
     if (!g || e.pointerId !== g.id) return;
     if (g.active) commit();
     g = null;
-    el.classList.remove('dragging');
+    el.classList.remove('dragging', 'grab');
   };
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
@@ -765,6 +774,7 @@ $('#btnSave').onclick = () => {
   if (activeTab === 'crop') commit();
   const { w, h } = exportSize();
   $('#sheetInfo').textContent = `JPEG · ${w}×${h} פיקסלים · ${((w * h) / 1e6).toFixed(1)}MP`;
+  $('#sheetVer').textContent = `Luma גרסה ${VERSION}`;
   sheet.hidden = false;
 };
 $('#btnCloseSheet').onclick = () => (sheet.hidden = true);
@@ -846,7 +856,14 @@ window.addEventListener('keydown', (e) => {
 renderTabs();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    .then((reg) => reg.update())
+    .catch(() => {});
+  // a new version took over: reload once so the new code runs (not mid-edit)
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !source) location.reload();
+  });
 }
 
 // test hook: lets the dev preview load a picture by URL (?src=...)

@@ -147,9 +147,9 @@ svg .fill { fill: currentColor; stroke: none; }
   margin: 12px 0 2px;
 }
 
-.slider { padding: 8px 0 4px; touch-action: pan-y; cursor: ew-resize; }
+.slider { padding: 8px 0 4px; touch-action: pan-y; }
 .slider input[type=range] { pointer-events: none; }
-.slider.dragging input[type=range]::-webkit-slider-thumb { transform: scale(1.15); }
+.slider.grab input[type=range]::-webkit-slider-thumb, .slider.dragging input[type=range]::-webkit-slider-thumb { transform: scale(1.2); background: #fff; box-shadow: 0 0 0 6px rgba(242,181,68,.25), 0 1px 6px rgba(0,0,0,.5); }
 .slider.dragging .slider-head .val { color: var(--accent); }
 .slider-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; margin-bottom: 6px; }
 .slider-head .val { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 44px; text-align: left; direction: ltr; }
@@ -228,3 +228,4 @@ input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 
   :root { --panel-h: 250px; }
   .panel { padding-inline: max(18px, calc(50% - 300px)); }
 }
+.ver { text-align: center; color: #5d5d64; font-size: 11px; margin: 8px 0 0; }
