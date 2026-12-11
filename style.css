@@ -65,6 +65,7 @@ svg .fill { fill: currentColor; stroke: none; }
   touch-action: none;
 }
 .canvas-wrap { position: relative; line-height: 0; }
+.cropping .canvas-wrap { overflow: visible; }
 #view { display: block; box-shadow: 0 8px 40px rgba(0,0,0,.55); }
 .grid-overlay {
   position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity .2s;
@@ -73,7 +74,38 @@ svg .fill { fill: currentColor; stroke: none; }
     linear-gradient(to right, transparent calc(33.333% - .5px), rgba(255,255,255,.45) calc(33.333% - .5px), rgba(255,255,255,.45) calc(33.333% + .5px), transparent calc(33.333% + .5px), transparent calc(66.666% - .5px), rgba(255,255,255,.45) calc(66.666% - .5px), rgba(255,255,255,.45) calc(66.666% + .5px), transparent calc(66.666% + .5px)),
     linear-gradient(to bottom, transparent calc(33.333% - .5px), rgba(255,255,255,.45) calc(33.333% - .5px), rgba(255,255,255,.45) calc(33.333% + .5px), transparent calc(33.333% + .5px), transparent calc(66.666% - .5px), rgba(255,255,255,.45) calc(66.666% - .5px), rgba(255,255,255,.45) calc(66.666% + .5px), transparent calc(66.666% + .5px));
 }
-.cropping .grid-overlay { opacity: 1; }
+.grid-overlay { opacity: 1; outline: 0; }
+
+/* crop box: the picture outside it is dimmed */
+.crop-box {
+  position: absolute; box-shadow: 0 0 0 9999px rgba(10,10,12,.62);
+  outline: 1.5px solid rgba(255,255,255,.95); touch-action: none; cursor: move;
+}
+.crop-box[hidden] { display: none; }
+.crop-box i { position: absolute; width: 44px; height: 44px; touch-action: none; }
+.crop-box i::after { content: ""; position: absolute; width: 18px; height: 18px; border: 0 solid #fff; }
+.crop-box i[data-h=nw] { top: -22px; left: -22px; cursor: nwse-resize; }
+.crop-box i[data-h=ne] { top: -22px; right: -22px; cursor: nesw-resize; }
+.crop-box i[data-h=sw] { bottom: -22px; left: -22px; cursor: nesw-resize; }
+.crop-box i[data-h=se] { bottom: -22px; right: -22px; cursor: nwse-resize; }
+.crop-box i[data-h=nw]::after { top: 19px; left: 19px; border-top-width: 3.5px; border-left-width: 3.5px; }
+.crop-box i[data-h=ne]::after { top: 19px; right: 19px; border-top-width: 3.5px; border-right-width: 3.5px; }
+.crop-box i[data-h=sw]::after { bottom: 19px; left: 19px; border-bottom-width: 3.5px; border-left-width: 3.5px; }
+.crop-box i[data-h=se]::after { bottom: 19px; right: 19px; border-bottom-width: 3.5px; border-right-width: 3.5px; }
+.crop-box i.edge::after { width: 22px; height: 3.5px; background: #fff; border: 0; border-radius: 2px; }
+.crop-box i[data-h=n] { top: -22px; left: calc(50% - 22px); cursor: ns-resize; }
+.crop-box i[data-h=s] { bottom: -22px; left: calc(50% - 22px); cursor: ns-resize; }
+.crop-box i[data-h=e] { right: -22px; top: calc(50% - 22px); cursor: ew-resize; }
+.crop-box i[data-h=w] { left: -22px; top: calc(50% - 22px); cursor: ew-resize; }
+.crop-box i[data-h=n]::after { top: 20px; left: 11px; }
+.crop-box i[data-h=s]::after { bottom: 20px; left: 11px; }
+.crop-box i[data-h=e]::after { right: 20px; top: 11px; width: 3.5px; height: 22px; }
+.crop-box i[data-h=w]::after { left: 20px; top: 11px; width: 3.5px; height: 22px; }
+.crop-box.locked i.edge { display: none; }
+.cropping #view { box-shadow: none; }
+
+.mask-chip.add { border-style: dashed; color: #c9c9cf; background: none; }
+.chip:disabled { opacity: .45; }
 .badge {
   position: absolute; top: 10px; inset-inline-start: 10px; line-height: 1;
   background: rgba(0,0,0,.6); padding: 6px 10px; border-radius: 999px; font-size: 13px;

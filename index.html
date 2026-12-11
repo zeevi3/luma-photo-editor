@@ -34,7 +34,11 @@
     <main class="stage" id="stage">
       <div class="canvas-wrap" id="canvasWrap">
         <canvas id="view"></canvas>
-        <div class="grid-overlay" aria-hidden="true"></div>
+        <div class="crop-box" id="cropBox" hidden>
+          <div class="grid-overlay" aria-hidden="true"></div>
+          <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
+          <i data-h="n" class="edge"></i><i data-h="s" class="edge"></i><i data-h="e" class="edge"></i><i data-h="w" class="edge"></i>
+        </div>
         <div class="badge" id="badge">מקור</div>
       </div>
       <div class="empty-state">
@@ -42,7 +46,7 @@
           <svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="22"/><path d="M32 10v44M10 32h44" opacity=".35"/><circle cx="32" cy="32" r="9" class="fill"/></svg>
         </div>
         <h1>עורך תמונות</h1>
-        <p>אור, צבע, גרייד, חיתוך ופילטרים. הכל נשאר בטלפון שלך.</p>
+        <p>אור, צבע, מסכות לשמיים ולאנשים, חיתוך ופילטרים. הכל נשאר בטלפון שלך.</p>
         <button class="primary" id="btnOpenBig">בחר תמונה</button>
       </div>
       <div class="toast" id="toast"></div>

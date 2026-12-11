@@ -1,4 +1,6 @@
-import { DEFAULTS, ASPECTS, Renderer, makeBlur, clampCenter } from './engine.js';
+import {
+  DEFAULTS, MASK_DEFAULTS, MASK_TYPES, ASPECTS, freshParams, aspectValue, fitCrop, viewGeometry, Renderer, makeBlur,
+} from './engine.js';
 
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
@@ -7,18 +9,24 @@ const wrap = $('#canvasWrap');
 const view = $('#view');
 const panel = $('#panel');
 const tabsEl = $('#tabs');
+const cropBox = $('#cropBox');
 
-const GEO_KEYS = ['rot90', 'flip', 'straighten', 'aspect', 'zoom', 'cx', 'cy'];
+const GEO_KEYS = ['rot90', 'flip', 'straighten', 'aspect', 'crop'];
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ---------- slider definitions ----------
 const S = (key, name, min, max, opts = {}) => ({ key, name, min, max, step: 1, ...opts });
 const HUE_TRACK = 'linear-gradient(to right,#f44,#fb3,#ee4,#4d4,#4dd,#48f,#a4f,#f4c,#f44)';
+const TEMP_TRACK = 'linear-gradient(to right,#3b7bff,#d8d8d8,#ffbb33)';
+const TINT_TRACK = 'linear-gradient(to right,#3fbf4f,#d8d8d8,#e04ed8)';
+const fmtEv = (v) => (v > 0 ? '+' : '') + v.toFixed(2);
+
 const TABS = [
   { id: 'presets', name: 'פילטרים', icon: '<circle cx="9" cy="10" r="5"/><circle cx="15" cy="10" r="5"/><circle cx="12" cy="15" r="5"/>' },
   {
     id: 'light', name: 'אור', icon: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/>',
     groups: [[null, [
-      S('exposure', 'חשיפה', -4, 4, { step: 0.01, fmt: (v) => (v > 0 ? '+' : '') + v.toFixed(2) }),
+      S('exposure', 'חשיפה', -4, 4, { step: 0.01, fmt: fmtEv }),
       S('contrast', 'ניגודיות', -100, 100),
       S('highlights', 'בהירים', -100, 100),
       S('shadows', 'צללים', -100, 100),
@@ -30,8 +38,8 @@ const TABS = [
     id: 'color', name: 'צבע', icon: '<path d="M12 3c4 5 6 8 6 11a6 6 0 01-12 0c0-3 2-6 6-11z"/>',
     groups: [
       ['איזון לבן', [
-        S('temp', 'טמפרטורה', -100, 100, { track: 'linear-gradient(to right,#3b7bff,#d8d8d8,#ffbb33)' }),
-        S('tint', 'גוון', -100, 100, { track: 'linear-gradient(to right,#3fbf4f,#d8d8d8,#e04ed8)' }),
+        S('temp', 'טמפרטורה', -100, 100, { track: TEMP_TRACK }),
+        S('tint', 'גוון', -100, 100, { track: TINT_TRACK }),
       ]],
       ['נוכחות', [
         S('vibrance', 'חיוניות', -100, 100),
@@ -39,6 +47,7 @@ const TABS = [
       ]],
     ],
   },
+  { id: 'masks', name: 'מסכות', icon: '<circle cx="12" cy="12" r="8"/><path d="M5 9c3 2 11 2 14 0" /><circle cx="12" cy="14.5" r="2.2" class="fill"/>' },
   {
     id: 'grade', name: 'גרייד', icon: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" class="fill"/>',
     groups: [
@@ -69,7 +78,22 @@ const TABS = [
   },
   { id: 'crop', name: 'חיתוך', icon: '<path d="M6 2v16h16"/><path d="M2 6h16v16"/>' },
 ];
-const SLIDERS = Object.fromEntries(TABS.flatMap((t) => (t.groups || []).flatMap((g) => g[1])).map((s) => [s.key, s]));
+
+const MASK_SLIDERS = [
+  S('exposure', 'חשיפה', -2, 2, { step: 0.01, fmt: fmtEv }),
+  S('contrast', 'ניגודיות', -100, 100),
+  S('highlights', 'בהירים', -100, 100),
+  S('shadows', 'צללים', -100, 100),
+  S('temp', 'טמפרטורה', -100, 100, { track: TEMP_TRACK }),
+  S('tint', 'גוון', -100, 100, { track: TINT_TRACK }),
+  S('saturation', 'רוויה', -100, 100),
+  S('clarity', 'בהירות מקומית', -100, 100),
+  S('dehaze', 'הסרת אובך', -100, 100),
+];
+const MASK_INFO = {
+  sky: { name: 'שמיים', icon: '<path d="M7 17a4 4 0 010-8 5.5 5.5 0 0110.6 1.5A3.3 3.3 0 0117 17z"/>' },
+  people: { name: 'אנשים', icon: '<circle cx="12" cy="7" r="3.2"/><path d="M5 20c0-4 3-6.5 7-6.5s7 2.5 7 6.5"/>' },
+};
 
 const PRESETS = [
   { name: 'מקור', p: {} },
@@ -86,13 +110,17 @@ const PRESETS = [
 ];
 
 // ---------- state ----------
-let params = { ...DEFAULTS };
+let params = freshParams();
 let history = [];
 let hIndex = -1;
 let activeTab = 'presets';
 let activePreset = 0;
 let renderer = null;
-let source = null; // { file, name, full: ImageBitmap, preview: ImageBitmap, blur }
+let source = null; // { file, name, full, preview, blur }
+let maskData = null; // { w, h, data, found: { sky, people } } once detected
+let detecting = null; // promise while the model runs
+let selectedMask = null;
+let showOverlay = false;
 let comparing = false;
 let pending = false;
 
@@ -114,9 +142,10 @@ function scheduleRender() {
 }
 
 function draw() {
+  const cropping = activeTab === 'crop';
   const r = stage.getBoundingClientRect();
-  const { a } = renderer.outputSize(params);
-  const pad = 16;
+  const { a } = renderer.outputSize(params, cropping);
+  const pad = cropping ? 28 : 16;
   const availW = r.width - pad * 2;
   const availH = r.height - pad * 2;
   let cssW = Math.min(availW, availH * a);
@@ -128,7 +157,9 @@ function draw() {
   const h = Math.min(Math.round(cssH * dpr), renderer.maxTex);
   view.style.width = cssW + 'px';
   view.style.height = cssH + 'px';
-  renderer.render(params, w, h, { bypass: comparing });
+  const overlay = activeTab === 'masks' && showOverlay && selectedMask ? MASK_TYPES.indexOf(selectedMask) : -1;
+  renderer.render(params, w, h, { bypass: comparing, full: cropping, showMask: overlay });
+  placeCropBox();
 }
 
 new ResizeObserver(scheduleRender).observe(stage);
@@ -152,6 +183,7 @@ function restore(i) {
   const s = JSON.parse(history[i]);
   params = s.params;
   activePreset = s.activePreset;
+  if (selectedMask && !params.masks[selectedMask]) selectedMask = MASK_TYPES.find((t) => params.masks[t]) || null;
   updateHistoryButtons();
   renderPanel();
   markTabs();
@@ -191,8 +223,12 @@ async function loadFile(file) {
   renderer.setImage(preview, blur);
   if (source) source.full.close?.();
   source = { file, name: file.name.replace(/\.[^.]+$/, '') || 'photo', full, preview, blur };
+  maskData = null;
+  detecting = null;
+  selectedMask = null;
+  showOverlay = false;
 
-  params = { ...DEFAULTS };
+  params = freshParams();
   activePreset = 0;
   history = [];
   hIndex = -1;
@@ -229,9 +265,11 @@ function renderTabs() {
     b.dataset.id = t.id;
     b.innerHTML = `<svg viewBox="0 0 24 24">${t.icon}</svg><span>${t.name}</span><i class="dot"></i>`;
     b.onclick = () => {
+      if (activeTab === 'crop' && t.id !== 'crop') commit();
       activeTab = t.id;
       renderTabs();
       renderPanel();
+      scheduleRender();
     };
     tabsEl.appendChild(b);
   }
@@ -242,17 +280,17 @@ function markTabs() {
   for (const b of tabsEl.children) {
     const t = TABS.find((x) => x.id === b.dataset.id);
     let edited = false;
-    if (t.groups) edited = t.groups.some((g) => g[1].some((s) => isChanged(s.key)));
-    else if (t.id === 'crop') edited = GEO_KEYS.some((k) => params[k] !== DEFAULTS[k]);
+    if (t.groups) edited = t.groups.some((g) => g[1].some((s) => isChanged(s, params, DEFAULTS)));
+    else if (t.id === 'crop') edited = GEO_KEYS.some((k) => !same(params[k], DEFAULTS[k]));
     else if (t.id === 'presets') edited = activePreset > 0;
+    else if (t.id === 'masks') edited = MASK_TYPES.some((k) => params.masks[k]);
     b.classList.toggle('edited', edited);
   }
 }
 
-function isChanged(key) {
-  const s = SLIDERS[key];
-  if (s?.neutral) return false;
-  return params[key] !== DEFAULTS[key];
+function isChanged(s, target, defaults) {
+  if (s.neutral) return false;
+  return target[s.key] !== defaults[s.key];
 }
 
 // ---------- panel ----------
@@ -263,15 +301,18 @@ function renderPanel() {
   const tab = TABS.find((t) => t.id === activeTab);
   if (tab.id === 'presets') return renderPresets();
   if (tab.id === 'crop') return renderCrop();
+  if (tab.id === 'masks') return renderMasks();
   for (const [title, sliders] of tab.groups) {
-    if (title) {
-      const h = document.createElement('h3');
-      h.textContent = title;
-      panel.appendChild(h);
-    }
+    if (title) addHeading(title);
     for (const s of sliders) panel.appendChild(makeSlider(s));
   }
   panel.scrollTop = 0;
+}
+
+function addHeading(text) {
+  const h = document.createElement('h3');
+  h.textContent = text;
+  panel.appendChild(h);
 }
 
 function fmt(s, v) {
@@ -285,14 +326,15 @@ function paintTrack(input, s, v) {
     return;
   }
   const pos = ((v - s.min) / (s.max - s.min)) * 100;
-  const zero = ((Math.max(s.min, 0) - s.min) / (s.max - s.min)) * 100;
+  const zero = ((Math.min(Math.max(0, s.min), s.max) - s.min) / (s.max - s.min)) * 100;
   const a = Math.min(pos, zero);
   const b = Math.max(pos, zero);
   input.style.setProperty('--fill',
     `linear-gradient(to right, transparent ${a}%, var(--accent) ${a}%, var(--accent) ${b}%, transparent ${b}%)`);
 }
 
-function makeSlider(s) {
+// target(): the object the slider edits (params, or one mask's settings)
+function makeSlider(s, target = () => params, defaults = DEFAULTS) {
   const el = document.createElement('div');
   el.className = 'slider';
   el.innerHTML = `<div class="slider-head"><span class="name">${s.name}</span><span class="val"></span></div>
@@ -300,25 +342,24 @@ function makeSlider(s) {
   const input = el.querySelector('input');
   const val = el.querySelector('.val');
   const sync = () => {
-    const v = params[s.key];
+    const v = target()[s.key];
     input.value = v;
     val.textContent = fmt(s, v);
-    el.classList.toggle('changed', isChanged(s.key));
+    el.classList.toggle('changed', isChanged(s, target(), defaults));
     paintTrack(input, s, v);
   };
   sync();
   input.addEventListener('input', () => {
-    params[s.key] = parseFloat(input.value);
+    target()[s.key] = parseFloat(input.value);
     sync();
     scheduleRender();
   });
   input.addEventListener('change', commit);
-  // double-tap the label to reset
   let last = 0;
   el.querySelector('.slider-head').addEventListener('pointerup', () => {
     const now = Date.now();
     if (now - last < 350) {
-      params[s.key] = DEFAULTS[s.key];
+      target()[s.key] = defaults[s.key];
       sync();
       scheduleRender();
       commit();
@@ -364,8 +405,9 @@ async function renderPresets() {
       thumbRenderer.setImage(small, source.blur);
       thumbSrc = source;
     }
+    const va = viewGeometry(DEFAULTS, thumbRenderer.srcW, thumbRenderer.srcH).va;
     PRESETS.forEach((pr, i) => {
-      const p = { ...DEFAULTS, ...pr.p, aspect: '1:1' };
+      const p = { ...freshParams(), ...pr.p, crop: fitCrop(1, va) };
       thumbRenderer.render(p, 156, 156);
       canvases[i].getContext('2d').drawImage(thumbRenderer.canvas, 0, 0);
     });
@@ -375,18 +417,148 @@ async function renderPresets() {
 }
 
 function applyPreset(i, row) {
-  const geo = Object.fromEntries(GEO_KEYS.map((k) => [k, params[k]]));
-  params = { ...DEFAULTS, ...PRESETS[i].p, ...geo };
+  const keep = Object.fromEntries([...GEO_KEYS, 'masks'].map((k) => [k, params[k]]));
+  params = { ...freshParams(), ...PRESETS[i].p, ...keep };
   activePreset = i;
   [...row.children].forEach((b, j) => b.classList.toggle('active', j === i));
   scheduleRender();
   commit();
 }
 
+// ---------- masks (sky / people) ----------
+function renderMasks() {
+  const active = MASK_TYPES.filter((t) => params.masks[t]);
+  if (selectedMask && !params.masks[selectedMask]) selectedMask = null;
+  if (!selectedMask && active.length) selectedMask = active[0];
+
+  const chips = document.createElement('div');
+  chips.className = 'chips';
+  for (const t of MASK_TYPES) {
+    const on = !!params.masks[t];
+    const c = document.createElement('button');
+    c.className = 'chip mask-chip' + (t === selectedMask ? ' active' : '') + (on ? '' : ' add');
+    c.innerHTML = `<svg viewBox="0 0 24 24">${MASK_INFO[t].icon}</svg> ${on ? '' : '+ '}${MASK_INFO[t].name}`;
+    c.onclick = () => (on ? selectMask(t) : addMask(t));
+    chips.appendChild(c);
+  }
+  panel.appendChild(chips);
+
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.id = 'maskStatus';
+  panel.appendChild(status);
+
+  if (!selectedMask) {
+    status.textContent = 'בחר שמיים או אנשים. Luma תזהה אותם אוטומטית בתמונה, ואז תוכל לשנות רק אותם.';
+    return;
+  }
+  const m = params.masks[selectedMask];
+  status.remove();
+
+  const tools = document.createElement('div');
+  tools.className = 'chip-row';
+  const mk = (label, onClick, activeState) => {
+    const b = document.createElement('button');
+    b.className = 'chip' + (activeState ? ' active' : '');
+    b.textContent = label;
+    b.onclick = onClick;
+    tools.appendChild(b);
+  };
+  mk('הצג מסכה', () => { showOverlay = !showOverlay; renderPanel(); scheduleRender(); }, showOverlay);
+  mk('הפוך', () => { m.invert = !m.invert; commit(); renderPanel(); scheduleRender(); }, m.invert);
+  mk('מחק', () => {
+    params.masks = { ...params.masks, [selectedMask]: null };
+    selectedMask = null;
+    commit();
+    renderPanel();
+    scheduleRender();
+  });
+  panel.appendChild(tools);
+
+  const target = () => params.masks[selectedMask];
+  for (const s of MASK_SLIDERS) panel.appendChild(makeSlider(s, target, MASK_DEFAULTS));
+}
+
+function selectMask(t) {
+  selectedMask = t;
+  renderPanel();
+  scheduleRender();
+}
+
+function setStatus(text) {
+  const el = $('#maskStatus');
+  if (el) el.textContent = text;
+}
+
+async function addMask(type) {
+  if (!maskData) {
+    if (!detecting) detecting = runDetection();
+    setStatus('מזהה שמיים ואנשים… (בפעם הראשונה יורד מודל קטן, כ‑4MB)');
+    panel.querySelectorAll('.mask-chip').forEach((c) => (c.disabled = true));
+    try {
+      await detecting;
+    } catch (e) {
+      console.error(e);
+      detecting = null;
+      toast('הזיהוי נכשל, בדוק חיבור לאינטרנט ונסה שוב');
+      renderPanel();
+      return;
+    }
+  }
+  if (!maskData.found[type]) {
+    toast(type === 'sky' ? 'לא נמצאו שמיים בתמונה' : 'לא נמצאו אנשים בתמונה');
+    renderPanel();
+    return;
+  }
+  params.masks = { ...params.masks, [type]: { ...MASK_DEFAULTS } };
+  selectedMask = type;
+  commit();
+  flashOverlay();
+  renderPanel();
+}
+
+async function runDetection() {
+  const forSource = source;
+  const { detect, hasContent } = await import('./segment.js');
+  const r = await detect(forSource.preview);
+  if (forSource !== source) throw new Error('image changed');
+  const data = new Uint8Array(r.w * r.h * 4);
+  for (let i = 0; i < r.w * r.h; i++) {
+    data[i * 4] = r.sky[i] * 255;
+    data[i * 4 + 1] = r.people[i] * 255;
+    data[i * 4 + 3] = 255;
+  }
+  maskData = { w: r.w, h: r.h, data, found: { sky: hasContent(r.sky), people: hasContent(r.people, 0.0005) } };
+  renderer.setMask(maskData);
+}
+
+let flashTimer;
+function flashOverlay() {
+  showOverlay = true;
+  scheduleRender();
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => {
+    showOverlay = false;
+    if (activeTab === 'masks') renderPanel();
+    scheduleRender();
+  }, 1400);
+}
+
 // ---------- crop ----------
 const ICON_ROT = '<svg viewBox="0 0 24 24"><path d="M4 4v6h6"/><path d="M5 10a8 8 0 112 7"/></svg>';
 const ICON_FLIP = '<svg viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M8 7L3 12l5 5z"/><path d="M16 7l5 5-5 5z"/></svg>';
-const ASPECT_LABEL = { orig: 'מקורי' };
+const ASPECT_LABEL = { free: 'חופשי', orig: 'מקורי' };
+
+const viewAspect = () => viewGeometry(params, source.preview.width, source.preview.height).va;
+const lockedRatio = () => aspectValue(params, source.preview.width, source.preview.height);
+
+function refitCrop(center = true) {
+  const r = lockedRatio();
+  const c = params.crop;
+  const cx = center ? 0.5 : c.x + c.w / 2;
+  const cy = center ? 0.5 : c.y + c.h / 2;
+  params.crop = r ? fitCrop(r, viewAspect(), cx, cy) : { x: 0, y: 0, w: 1, h: 1 };
+}
 
 function renderCrop() {
   const chips = document.createElement('div');
@@ -397,8 +569,7 @@ function renderCrop() {
     c.textContent = ASPECT_LABEL[k] || k;
     c.onclick = () => {
       params.aspect = k;
-      params.zoom = 1;
-      params.cx = params.cy = 0.5;
+      if (k !== 'free') refitCrop(false);
       geoChanged();
       renderPanel();
     };
@@ -411,45 +582,105 @@ function renderCrop() {
   const rot = document.createElement('button');
   rot.className = 'chip';
   rot.innerHTML = ICON_ROT + ' סובב';
-  rot.onclick = () => { params.rot90 = (params.rot90 + 3) % 4; params.cx = params.cy = 0.5; geoChanged(); };
+  rot.onclick = () => { params.rot90 = (params.rot90 + 3) % 4; refitCrop(); geoChanged(); };
   const flip = document.createElement('button');
   flip.className = 'chip';
   flip.innerHTML = ICON_FLIP + ' הפוך';
-  flip.onclick = () => { params.flip = !params.flip; params.cx = 1 - params.cx; geoChanged(); };
+  flip.onclick = () => {
+    params.flip = !params.flip;
+    const c = params.crop;
+    params.crop = { ...c, x: 1 - c.x - c.w };
+    geoChanged();
+  };
   const reset = document.createElement('button');
   reset.className = 'chip';
   reset.textContent = 'אפס';
-  reset.onclick = () => { for (const k of GEO_KEYS) params[k] = DEFAULTS[k]; geoChanged(); renderPanel(); };
+  reset.onclick = () => { for (const k of GEO_KEYS) params[k] = structuredClone(DEFAULTS[k]); geoChanged(); renderPanel(); };
   row.append(rot, flip, reset);
   panel.appendChild(row);
 
-  panel.appendChild(makeGeoSlider(S('straighten', 'יישור', -45, 45, { step: 0.1, fmt: (v) => v.toFixed(1) + '°' })));
-  panel.appendChild(makeGeoSlider(S('zoom', 'זום', 1, 4, { step: 0.01, fmt: (v) => v.toFixed(2) + '×' })));
+  panel.appendChild(makeSlider(S('straighten', 'יישור', -45, 45, { step: 0.1, fmt: (v) => v.toFixed(1) + '°' })));
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'גרור את התמונה כדי למקם, צבוט כדי להתקרב.';
+  hint.textContent = 'גרור את הפינות או את הצלעות כדי לחתוך, ואת המסגרת כדי להזיז אותה.';
   panel.appendChild(hint);
 }
 
-function makeGeoSlider(s) {
-  SLIDERS[s.key] = s;
-  const el = makeSlider(s);
-  el.querySelector('input').addEventListener('input', () => {
-    Object.assign(params, clampCenter(params, source.preview.width, source.preview.height));
-  });
-  return el;
-}
-
 function geoChanged() {
-  Object.assign(params, clampCenter(params, source.preview.width, source.preview.height));
   scheduleRender();
   commit();
 }
 
-// ---------- stage gestures: compare (hold) / pan + pinch in crop ----------
-const pointers = new Map();
-let pinchStart = null;
+function placeCropBox() {
+  const on = activeTab === 'crop';
+  cropBox.hidden = !on;
+  if (!on) return;
+  const c = params.crop;
+  Object.assign(cropBox.style, {
+    left: c.x * 100 + '%', top: c.y * 100 + '%', width: c.w * 100 + '%', height: c.h * 100 + '%',
+  });
+  cropBox.classList.toggle('locked', !!lockedRatio());
+}
 
+// drag handles: corners keep the opposite corner fixed, edges move one side
+const MIN = 0.06;
+let drag = null;
+
+cropBox.addEventListener('pointerdown', (e) => {
+  const handle = e.target.dataset.h || 'move';
+  cropBox.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, handle, start: { ...params.crop }, x: e.clientX, y: e.clientY };
+  e.stopPropagation();
+});
+
+cropBox.addEventListener('pointermove', (e) => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const rect = view.getBoundingClientRect();
+  const dx = (e.clientX - drag.x) / rect.width;
+  const dy = (e.clientY - drag.y) / rect.height;
+  const s = drag.start;
+  const h = drag.handle;
+  let c = { ...s };
+  if (h === 'move') {
+    c.x = Math.min(1 - s.w, Math.max(0, s.x + dx));
+    c.y = Math.min(1 - s.h, Math.max(0, s.y + dy));
+  } else if (h.length === 2) {
+    const sx = h.includes('e') ? 1 : -1;
+    const sy = h.includes('s') ? 1 : -1;
+    const ax = sx > 0 ? s.x : s.x + s.w; // fixed corner
+    const ay = sy > 0 ? s.y : s.y + s.h;
+    const px = (sx > 0 ? s.x + s.w : s.x) + dx;
+    const py = (sy > 0 ? s.y + s.h : s.y) + dy;
+    let w = Math.max(MIN, (px - ax) * sx);
+    let hh = Math.max(MIN, (py - ay) * sy);
+    const r = lockedRatio();
+    const nr = r ? r / viewAspect() : null; // normalized w/h
+    if (nr) { if (w / hh > nr) w = hh * nr; else hh = w / nr; }
+    const availW = sx > 0 ? 1 - ax : ax;
+    const availH = sy > 0 ? 1 - ay : ay;
+    let k = Math.min(1, availW / w, availH / hh);
+    if (!nr) { w = Math.min(w, availW); hh = Math.min(hh, availH); k = 1; }
+    w *= k; hh *= k;
+    c = { x: sx > 0 ? ax : ax - w, y: sy > 0 ? ay : ay - hh, w, h: hh };
+  } else {
+    if (h === 'e') c.w = Math.min(1 - s.x, Math.max(MIN, s.w + dx));
+    if (h === 'w') { const x = Math.min(s.x + s.w - MIN, Math.max(0, s.x + dx)); c.w = s.x + s.w - x; c.x = x; }
+    if (h === 's') c.h = Math.min(1 - s.y, Math.max(MIN, s.h + dy));
+    if (h === 'n') { const y = Math.min(s.y + s.h - MIN, Math.max(0, s.y + dy)); c.h = s.y + s.h - y; c.y = y; }
+  }
+  params.crop = c;
+  placeCropBox();
+});
+
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  drag = null;
+  commit();
+}
+cropBox.addEventListener('pointerup', endDrag);
+cropBox.addEventListener('pointercancel', endDrag);
+
+// ---------- hold to compare ----------
 function setCompare(on) {
   if (comparing === on) return;
   comparing = on;
@@ -457,56 +688,15 @@ function setCompare(on) {
   scheduleRender();
 }
 
+const holding = new Set();
 stage.addEventListener('pointerdown', (e) => {
-  if (!source || !wrap.contains(e.target)) return;
-  stage.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (activeTab !== 'crop') { setCompare(true); return; }
-  if (pointers.size === 2) {
-    const [a, b] = [...pointers.values()];
-    pinchStart = { d: Math.hypot(a.x - b.x, a.y - b.y), zoom: params.zoom };
-  }
+  if (!source || activeTab === 'crop' || !wrap.contains(e.target)) return;
+  holding.add(e.pointerId);
+  setCompare(true);
 });
-
-stage.addEventListener('pointermove', (e) => {
-  const prev = pointers.get(e.pointerId);
-  if (!prev || activeTab !== 'crop') return;
-  const cur = { x: e.clientX, y: e.clientY };
-  pointers.set(e.pointerId, cur);
-  const W = source.preview.width;
-  const H = source.preview.height;
-  if (pointers.size >= 2 && pinchStart) {
-    const [a, b] = [...pointers.values()];
-    const d = Math.hypot(a.x - b.x, a.y - b.y);
-    params.zoom = Math.min(4, Math.max(1, (pinchStart.zoom * d) / pinchStart.d));
-  } else if (pointers.size === 1) {
-    // move the crop opposite to the finger, in rotated-source space
-    const rect = view.getBoundingClientRect();
-    const { w, h } = renderer.outputSize(params);
-    const dx = ((cur.x - prev.x) / rect.width) * w;
-    const dy = ((cur.y - prev.y) / rect.height) * h;
-    const th = (-params.straighten * Math.PI) / 180;
-    const rx = Math.cos(th) * dx - Math.sin(th) * dy;
-    const ry = Math.sin(th) * dx + Math.cos(th) * dy;
-    const odd = params.rot90 % 2 === 1;
-    params.cx -= rx / (odd ? H : W);
-    params.cy -= ry / (odd ? W : H);
-  }
-  Object.assign(params, clampCenter(params, W, H));
-  scheduleRender();
-});
-
-function endPointer(e) {
-  if (!pointers.delete(e.pointerId)) return;
-  if (pointers.size < 2) pinchStart = null;
-  if (activeTab !== 'crop') setCompare(false);
-  else if (pointers.size === 0) {
-    if (activeTab === 'crop') renderPanel();
-    commit();
-  }
-}
-stage.addEventListener('pointerup', endPointer);
-stage.addEventListener('pointercancel', endPointer);
+const release = (e) => { if (holding.delete(e.pointerId) && !holding.size) setCompare(false); };
+stage.addEventListener('pointerup', release);
+stage.addEventListener('pointercancel', release);
 
 const cmp = $('#btnCompare');
 cmp.addEventListener('pointerdown', () => setCompare(true));
@@ -529,6 +719,7 @@ function exportSize() {
 
 $('#btnSave').onclick = () => {
   if (!source) return;
+  if (activeTab === 'crop') commit();
   const { w, h } = exportSize();
   $('#sheetInfo').textContent = `JPEG · ${w}×${h} פיקסלים · ${((w * h) / 1e6).toFixed(1)}MP`;
   sheet.hidden = false;
@@ -544,6 +735,7 @@ async function renderExport() {
   try {
     const img = await fitBitmap(source.full, Math.max(fw, fh));
     r.setImage(img, source.blur);
+    if (maskData) r.setMask(maskData);
     r.render(params, w, h);
     return await new Promise((res, rej) =>
       canvas.toBlob((b) => (b ? res(b) : rej(new Error('toBlob failed'))), 'image/jpeg', quality.value / 100));
@@ -598,7 +790,7 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
 window.addEventListener('keydown', (e) => {

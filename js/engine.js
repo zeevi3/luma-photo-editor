@@ -2,6 +2,12 @@
 // adjustment. The same class renders the live preview, the preset thumbnails
 // and the full-resolution export, each on its own canvas.
 
+export const MASK_DEFAULTS = Object.freeze({
+  invert: false, exposure: 0, contrast: 0, highlights: 0, shadows: 0,
+  temp: 0, tint: 0, saturation: 0, clarity: 0, dehaze: 0,
+});
+export const MASK_TYPES = ['sky', 'people'];
+
 export const DEFAULTS = Object.freeze({
   // light
   exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
@@ -13,9 +19,13 @@ export const DEFAULTS = Object.freeze({
   clarity: 0, dehaze: 0, vignette: 0, grain: 0, fade: 0,
   // detail
   sharpen: 0,
-  // geometry
-  rot90: 0, flip: false, straighten: 0, aspect: 'orig', zoom: 1, cx: 0.5, cy: 0.5,
+  // geometry: crop is a rectangle (0..1) inside the straightened picture
+  rot90: 0, flip: false, straighten: 0, aspect: 'free', crop: Object.freeze({ x: 0, y: 0, w: 1, h: 1 }),
+  // local adjustments: null or an object like MASK_DEFAULTS
+  masks: Object.freeze({ sky: null, people: null }),
 });
+
+export const freshParams = () => JSON.parse(JSON.stringify(DEFAULTS));
 
 const VERT = `
 attribute vec2 aPos;
@@ -35,14 +45,25 @@ uniform vec2 uTexel;
 uniform float uAspect;
 uniform float uBypass;
 
+uniform sampler2D uMask;
 uniform float uExposure, uContrast, uHighlights, uShadows, uWhites, uBlacks;
-uniform vec3 uWB;
+uniform float uTemp, uTint;
+// per mask (0 = sky in R, 1 = people in G):
+// A = exposure, contrast, highlights, shadows ; B = temp, tint, saturation, clarity
+// C = dehaze, invert, enabled, -
+uniform vec4 uMA0, uMB0, uMC0, uMA1, uMB1, uMC1;
+uniform float uShowMask;
 uniform float uVibrance, uSaturation;
 uniform vec3 uShTint, uHiTint;
 uniform float uBalance;
 uniform float uClarity, uDehaze, uVignette, uGrain, uFade, uSharpen;
 
 const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 wbMul(float t, float ti) {
+  vec3 wb = vec3(1.0 + 0.35 * t, 1.0 - 0.25 * ti, 1.0 - 0.45 * t);
+  return wb / dot(wb, LW);
+}
 
 vec3 toLin(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
 vec3 toGam(vec3 c) { return pow(max(c, 0.0), vec3(1.0 / 2.2)); }
@@ -73,14 +94,23 @@ void main() {
 
   vec3 b = texture2D(uBlur, suv).rgb; // low-frequency copy for local ops
 
+  // Local (masked) adjustments add on top of the global sliders.
+  vec2 mk = texture2D(uMask, suv).rg;
+  float w0 = mix(mk.r, 1.0 - mk.r, uMC0.y) * uMC0.z;
+  float w1 = mix(mk.g, 1.0 - mk.g, uMC1.y) * uMC1.z;
+  vec4 pA = vec4(uExposure, uContrast, uHighlights, uShadows) + uMA0 * w0 + uMA1 * w1;
+  vec4 pB = vec4(uTemp, uTint, uSaturation, uClarity) + uMB0 * w0 + uMB1 * w1;
+  float pDehaze = uDehaze + uMC0.x * w0 + uMC1.x * w1;
+
   // White balance and exposure in linear light.
-  vec3 lin = toLin(c) * uWB * exp2(uExposure);
-  vec3 linB = toLin(b) * uWB * exp2(uExposure);
+  vec3 wbm = wbMul(pB.x, pB.y) * exp2(pA.x);
+  vec3 lin = toLin(c) * wbm;
+  vec3 linB = toLin(b) * wbm;
 
   // Dehaze: remove a veil estimated from the local minimum channel.
-  if (uDehaze != 0.0) {
+  if (pDehaze != 0.0) {
     float veil = min(min(linB.r, linB.g), linB.b);
-    float k = uDehaze * 0.85;
+    float k = clamp(pDehaze, -1.0, 1.0) * 0.85;
     lin = (lin - veil * k) / max(1.0 - veil * k, 0.15);
     linB = (linB - veil * k) / max(1.0 - veil * k, 0.15);
   }
@@ -98,20 +128,20 @@ void main() {
   float shW = 1.0 - smoothstep(0.05, 0.65, Lb);
   float hiW = smoothstep(0.35, 0.95, Lb);
   float L2 = clamp(L, 0.0, 1.0);
-  L2 = pow(L2, exp2(-uShadows * shW * 1.1));
-  L2 = 1.0 - pow(1.0 - L2, exp2(uHighlights * hiW * 1.1));
-  L2 += max(L - 1.0, 0.0) * (1.0 + min(uHighlights, 0.0)); // keep overs, tame on recovery
+  L2 = pow(L2, exp2(-pA.w * shW * 1.1));
+  L2 = 1.0 - pow(1.0 - L2, exp2(pA.z * hiW * 1.1));
+  L2 += max(L - 1.0, 0.0) * (1.0 + clamp(pA.z, -1.0, 0.0)); // keep overs, tame on recovery
   c *= L2 / L;
 
   // Clarity: local contrast boost, strongest in the midtones.
-  if (uClarity != 0.0) {
+  if (pB.w != 0.0) {
     float Lc = dot(c, LW);
     float mid = 1.0 - pow(abs(Lc * 2.0 - 1.0), 2.0);
-    c += (Lc - Lb) * uClarity * 1.4 * mid;
+    c += (Lc - Lb) * pB.w * 1.4 * mid;
   }
 
   // Contrast: smooth S-curve around mid grey, per channel.
-  c += uContrast * 2.0 * c * (1.0 - c) * (2.0 * c - 1.0);
+  c += clamp(pA.y, -1.0, 1.5) * 2.0 * c * (1.0 - c) * (2.0 * c - 1.0);
 
   // Saturation and vibrance.
   float g = dot(c, LW);
@@ -119,7 +149,7 @@ void main() {
   float mn = min(min(c.r, c.g), c.b);
   float sat = mx - mn;
   float vib = uVibrance * (1.0 - smoothstep(0.0, 0.7, sat));
-  c = mix(vec3(g), c, max(0.0, 1.0 + uSaturation + vib));
+  c = mix(vec3(g), c, max(0.0, 1.0 + pB.z + vib));
 
   // Split toning (color grading) for shadows and highlights.
   float gl = clamp(dot(c, LW), 0.0, 1.0);
@@ -147,7 +177,12 @@ void main() {
     c += n * uGrain * 0.12;
   }
 
-  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+  c = clamp(c, 0.0, 1.0);
+  if (uShowMask > -0.5) {
+    float wm = uShowMask < 0.5 ? w0 / max(uMC0.z, 1e-3) : w1 / max(uMC1.z, 1e-3);
+    c = mix(c, vec3(1.0, 0.18, 0.22), wm * 0.55);
+  }
+  gl_FragColor = vec4(c, 1.0);
 }`;
 
 function hueToRgb(h) {
@@ -168,41 +203,51 @@ const mul = (m, n) => [
   m[3] * n[0] + m[4] * n[3], m[3] * n[1] + m[4] * n[4], m[3] * n[2] + m[4] * n[5] + m[5],
 ];
 
-export const ASPECTS = { orig: null, '1:1': 1, '4:5': 4 / 5, '3:4': 3 / 4, '9:16': 9 / 16, '16:9': 16 / 9, '3:2': 3 / 2 };
+export const ASPECTS = { free: null, orig: 'orig', '1:1': 1, '4:5': 4 / 5, '3:4': 3 / 4, '9:16': 9 / 16, '16:9': 16 / 9, '3:2': 3 / 2 };
 
-// Geometry of the crop in "rotated source" space, where the picture has
-// already been turned by rot90 and is W x H units in size.
-export function cropGeometry(p, srcW, srcH) {
+// The "view" is the picture after rot90 / flip / straighten, trimmed to the
+// largest upright rectangle with the picture's own aspect. Sizes are in
+// source pixels; W x H is the picture after rot90.
+export function viewGeometry(p, srcW, srcH) {
   const odd = p.rot90 % 2 === 1;
   const W = odd ? srcH : srcW;
   const H = odd ? srcW : srcH;
-  const a = ASPECTS[p.aspect] ?? W / H;
+  const a = W / H;
   const th = (-p.straighten * Math.PI) / 180;
   const cs = Math.abs(Math.cos(th));
   const sn = Math.abs(Math.sin(th));
-  const sMax = Math.min(W / (cs * a + sn), H / (sn * a + cs));
-  const ch = sMax / Math.max(1, p.zoom);
-  const cw = ch * a;
-  const ex = (cs * cw + sn * ch) / 2;
-  const ey = (sn * cw + cs * ch) / 2;
-  return { W, H, a, th, cw, ch, ex, ey };
+  const vh = Math.min(W / (cs * a + sn), H / (sn * a + cs));
+  return { W, H, th, vw: vh * a, vh, va: a };
 }
 
-export function clampCenter(p, srcW, srcH) {
-  const g = cropGeometry(p, srcW, srcH);
-  const lo = (e, S) => e / S;
-  const cx = Math.min(1 - lo(g.ex, g.W), Math.max(lo(g.ex, g.W), p.cx));
-  const cy = Math.min(1 - lo(g.ey, g.H), Math.max(lo(g.ey, g.H), p.cy));
-  return { cx: Number.isFinite(cx) ? cx : 0.5, cy: Number.isFinite(cy) ? cy : 0.5 };
+// Aspect ratio (w/h in pixels) that a preset asks for, or null for free.
+export function aspectValue(p, srcW, srcH) {
+  const v = ASPECTS[p.aspect];
+  if (v === 'orig') return viewGeometry(p, srcW, srcH).va;
+  return v ?? null;
 }
 
-function buildXform(p, srcW, srcH) {
-  const g = cropGeometry(p, srcW, srcH);
+// Largest crop of the given pixel aspect, centred on (cx, cy) where possible.
+export function fitCrop(ratio, va, cx = 0.5, cy = 0.5) {
+  let w = 1;
+  let h = va / ratio; // normalized: (w * va) / h = ratio
+  if (h > 1) { w = 1 / h; h = 1; }
+  const x = Math.min(1 - w, Math.max(0, cx - w / 2));
+  const y = Math.min(1 - h, Math.max(0, cy - h / 2));
+  return { x, y, w, h };
+}
+
+const FULL = { x: 0, y: 0, w: 1, h: 1 };
+
+function buildXform(p, srcW, srcH, full) {
+  const g = viewGeometry(p, srcW, srcH);
+  const cr = full ? FULL : p.crop;
   const cos = Math.cos(g.th);
   const sin = Math.sin(g.th);
-  let m = [g.cw, 0, -g.cw / 2, 0, g.ch, -g.ch / 2];
+  let m = [cr.w, 0, cr.x, 0, cr.h, cr.y];
+  m = mul([g.vw, 0, -g.vw / 2, 0, g.vh, -g.vh / 2], m);
   m = mul([cos, -sin, 0, sin, cos, 0], m);
-  m = mul([1 / g.W, 0, p.cx, 0, 1 / g.H, p.cy], m);
+  m = mul([1 / g.W, 0, 0.5, 0, 1 / g.H, 0.5], m);
   if (p.flip) m = mul([-1, 0, 1, 0, 1, 0], m);
   const rots = [
     [1, 0, 0, 0, 1, 0],
@@ -211,8 +256,10 @@ function buildXform(p, srcW, srcH) {
     [0, -1, 1, 1, 0, 0],
   ];
   m = mul(rots[p.rot90 % 4], m);
+  const w = g.vw * cr.w;
+  const h = g.vh * cr.h;
   // column-major mat3 for GLSL
-  return { mat: new Float32Array([m[0], m[3], 0, m[1], m[4], 0, m[2], m[5], 1]), geo: g };
+  return { mat: new Float32Array([m[0], m[3], 0, m[1], m[4], 0, m[2], m[5], 1]), w, h, a: w / h };
 }
 
 export class Renderer {
@@ -256,6 +303,7 @@ export class Renderer {
     }
     gl.uniform1i(this.u.uImg, 0);
     gl.uniform1i(this.u.uBlur, 1);
+    gl.uniform1i(this.u.uMask, 2);
     this.texImg = gl.createTexture();
     this.texBlur = gl.createTexture();
   }
@@ -279,25 +327,50 @@ export class Renderer {
     this.srcH = image.height;
     this._upload(this.texImg, 0, image, true);
     this._upload(this.texBlur, 1, blur, false);
+    this.setMask(null);
   }
 
-  // Output size in source pixels for the current crop.
-  outputSize(p) {
-    const g = cropGeometry(p, this.srcW, this.srcH);
-    return { w: g.cw, h: g.ch, a: g.a };
+  // mask: { w, h, data: Uint8Array RGBA } with sky in R and people in G
+  setMask(mask) {
+    const gl = this.gl;
+    if (!this.texMask) this.texMask = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.texMask);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    if (mask) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mask.w, mask.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, mask.data);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  render(p, w, h, { bypass = false } = {}) {
+  // Output size in source pixels (full = ignore the crop rectangle).
+  outputSize(p, full = false) {
+    const x = buildXform(p, this.srcW, this.srcH, full);
+    return { w: x.w, h: x.h, a: x.a };
+  }
+
+  render(p, w, h, { bypass = false, full = false, showMask = -1 } = {}) {
     const gl = this.gl;
     const c = this.canvas;
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     gl.viewport(0, 0, w, h);
-    const { mat, geo } = buildXform(p, this.srcW, this.srcH);
+    const xf = buildXform(p, this.srcW, this.srcH, full);
     const U = this.u;
-    gl.uniformMatrix3fv(U.uXform, false, mat);
+    gl.uniformMatrix3fv(U.uXform, false, xf.mat);
     gl.uniform2f(U.uTexel, 1 / this.srcW, 1 / this.srcH);
-    gl.uniform1f(U.uAspect, geo.a);
+    gl.uniform1f(U.uAspect, xf.a);
     gl.uniform1f(U.uBypass, bypass ? 1 : 0);
+    gl.uniform1f(U.uShowMask, showMask);
+
+    MASK_TYPES.forEach((type, i) => {
+      const m = p.masks?.[type];
+      const q = m || MASK_DEFAULTS;
+      gl.uniform4f(U['uMA' + i], q.exposure, q.contrast / 100, q.highlights / 100, q.shadows / 100);
+      gl.uniform4f(U['uMB' + i], q.temp / 100, q.tint / 100, q.saturation / 100, q.clarity / 100);
+      gl.uniform4f(U['uMC' + i], q.dehaze / 100, q.invert ? 1 : 0, m ? 1 : 0, 0);
+    });
 
     gl.uniform1f(U.uExposure, p.exposure);
     gl.uniform1f(U.uContrast, p.contrast / 100);
@@ -306,11 +379,8 @@ export class Renderer {
     gl.uniform1f(U.uWhites, p.whites / 100);
     gl.uniform1f(U.uBlacks, p.blacks / 100);
 
-    const t = p.temp / 100;
-    const ti = p.tint / 100;
-    const wb = [1 + 0.35 * t, 1 - 0.25 * ti, 1 - 0.45 * t];
-    const wl = 0.2126 * wb[0] + 0.7152 * wb[1] + 0.0722 * wb[2];
-    gl.uniform3f(U.uWB, wb[0] / wl, wb[1] / wl, wb[2] / wl);
+    gl.uniform1f(U.uTemp, p.temp / 100);
+    gl.uniform1f(U.uTint, p.tint / 100);
     gl.uniform1f(U.uVibrance, p.vibrance / 100);
     gl.uniform1f(U.uSaturation, p.saturation / 100);
 
