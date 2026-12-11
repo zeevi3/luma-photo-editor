@@ -1,6 +1,7 @@
 import {
   DEFAULTS, MASK_DEFAULTS, MASK_TYPES, ASPECTS, freshParams, aspectValue, fitCrop, viewGeometry, Renderer, makeBlur,
 } from './engine.js';
+import { readExif, withExif } from './exif.js';
 
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
@@ -11,7 +12,7 @@ const panel = $('#panel');
 const tabsEl = $('#tabs');
 const cropBox = $('#cropBox');
 
-export const VERSION = '4';
+export const VERSION = '5';
 const GEO_KEYS = ['rot90', 'flip', 'straighten', 'aspect', 'crop'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -115,7 +116,7 @@ let params = freshParams();
 let history = [];
 let hIndex = -1;
 let activeTab = 'presets';
-let activePreset = 0;
+let activePreset = 'b0'; // 'b<i>' built-in, 'u<id>' saved by the user
 let renderer = null;
 let source = null; // { file, name, full, preview, blur }
 let maskData = null; // { w, h, data, found: { sky, people } } once detected
@@ -159,7 +160,7 @@ function draw() {
   view.style.width = cssW + 'px';
   view.style.height = cssH + 'px';
   const overlay = activeTab === 'masks' && showOverlay && selectedMask ? MASK_TYPES.indexOf(selectedMask) : -1;
-  renderer.render(params, w, h, { bypass: comparing, full: cropping, showMask: overlay });
+  renderer.render(params, w, h, { bypass: comparing, full: cropping, showMask: overlay, win: cropping ? null : zoomWindow() });
   placeCropBox();
 }
 
@@ -223,14 +224,16 @@ async function loadFile(file) {
   const blur = makeBlur(preview);
   renderer.setImage(preview, blur);
   if (source) source.full.close?.();
-  source = { file, name: file.name.replace(/\.[^.]+$/, '') || 'photo', full, preview, blur };
+  const exif = await readExif(file).catch(() => null);
+  source = { file, name: file.name.replace(/\.[^.]+$/, '') || 'photo', full, preview, blur, exif };
   maskData = null;
   detecting = null;
+  resetZoom();
   selectedMask = null;
   showOverlay = false;
 
   params = freshParams();
-  activePreset = 0;
+  activePreset = 'b0';
   history = [];
   hIndex = -1;
   commit();
@@ -268,6 +271,7 @@ function renderTabs() {
     b.onclick = () => {
       if (activeTab === 'crop' && t.id !== 'crop') commit();
       activeTab = t.id;
+      if (t.id === 'crop') resetZoom();
       renderTabs();
       renderPanel();
       scheduleRender();
@@ -283,7 +287,7 @@ function markTabs() {
     let edited = false;
     if (t.groups) edited = t.groups.some((g) => g[1].some((s) => isChanged(s, params, DEFAULTS)));
     else if (t.id === 'crop') edited = GEO_KEYS.some((k) => !same(params[k], DEFAULTS[k]));
-    else if (t.id === 'presets') edited = activePreset > 0;
+    else if (t.id === 'presets') edited = activePreset !== 'b0';
     else if (t.id === 'masks') edited = MASK_TYPES.some((k) => params.masks[k]);
     b.classList.toggle('edited', edited);
   }
@@ -425,30 +429,79 @@ function makeSlider(s, target = () => params, defaults = DEFAULTS) {
 let thumbRenderer = null;
 let thumbSrc = null;
 
+const TONE_KEYS = Object.keys(DEFAULTS).filter((k) => !GEO_KEYS.includes(k) && k !== 'masks');
+const store = {
+  get(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+  },
+  set(key, v) { localStorage.setItem(key, JSON.stringify(v)); },
+};
+const userPresets = () => store.get('luma.presets', []);
+const toneOf = (p) => Object.fromEntries(TONE_KEYS.filter((k) => p[k] !== DEFAULTS[k]).map((k) => [k, p[k]]));
+
+function allPresets() {
+  return [
+    { id: 'b0', ...PRESETS[0] },
+    ...userPresets().map((u) => ({ id: 'u' + u.id, name: u.name, p: u.p, user: true })),
+    ...PRESETS.slice(1).map((pr, i) => ({ id: 'b' + (i + 1), ...pr })),
+  ];
+}
+
 async function renderPresets() {
   const row = document.createElement('div');
   row.className = 'presets';
   panel.appendChild(row);
-  const hint = document.createElement('p');
-  hint.className = 'hint';
-  hint.textContent = 'בחר פילטר ואז כוונן באור ובצבע. הקשה כפולה על שם של סליידר מאפסת אותו.';
-  panel.appendChild(hint);
 
+  const add = document.createElement('button');
+  add.className = 'preset add-preset';
+  add.innerHTML = '<div class="plus">+</div><span>שמור פילטר</span>';
+  add.onclick = () => showSaveForm();
+  row.appendChild(add);
+
+  const list = allPresets();
   const canvases = [];
-  PRESETS.forEach((pr, i) => {
+  list.forEach((pr) => {
     const b = document.createElement('button');
-    b.className = 'preset' + (i === activePreset ? ' active' : '');
+    b.className = 'preset' + (pr.id === activePreset ? ' active' : '') + (pr.user ? ' user' : '');
+    b.dataset.id = pr.id;
     const c = document.createElement('canvas');
     c.width = c.height = 156;
     b.append(c);
     const label = document.createElement('span');
     label.textContent = pr.name;
     b.append(label);
-    b.onclick = () => applyPreset(i, row);
+    b.onclick = () => { if (!b.dataset.held) applyPreset(pr, row); delete b.dataset.held; };
+    if (pr.user) longPress(b, () => { b.dataset.held = '1'; deletePreset(pr); });
     row.appendChild(b);
     canvases.push(c);
   });
-  row.children[activePreset]?.scrollIntoView({ inline: 'center', block: 'nearest' });
+  row.querySelector('.preset.active')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+
+  const tools = document.createElement('div');
+  tools.className = 'chip-row';
+  const copy = document.createElement('button');
+  copy.className = 'chip';
+  copy.textContent = 'העתק עריכה';
+  copy.onclick = copyEdits;
+  const paste = document.createElement('button');
+  paste.className = 'chip';
+  paste.textContent = 'הדבק עריכה';
+  paste.disabled = !store.get('luma.clipboard', null);
+  paste.onclick = pasteEdits;
+  tools.append(copy, paste);
+  panel.appendChild(tools);
+
+  const form = document.createElement('div');
+  form.className = 'save-form';
+  form.id = 'saveForm';
+  form.hidden = true;
+  form.innerHTML = '<input type="text" maxlength="18" placeholder="שם הפילטר"><button class="chip active">שמור</button><button class="chip">ביטול</button>';
+  panel.appendChild(form);
+
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = 'העתק עריכה ⟵ פתח תמונה אחרת ⟵ הדבק. לחיצה ארוכה על פילטר שלך מוחקת אותו.';
+  panel.appendChild(hint);
 
   try {
     if (!thumbRenderer) thumbRenderer = new Renderer(document.createElement('canvas'), { preserve: true });
@@ -458,7 +511,7 @@ async function renderPresets() {
       thumbSrc = source;
     }
     const va = viewGeometry(DEFAULTS, thumbRenderer.srcW, thumbRenderer.srcH).va;
-    PRESETS.forEach((pr, i) => {
+    list.forEach((pr, i) => {
       const p = { ...freshParams(), ...pr.p, crop: fitCrop(1, va) };
       thumbRenderer.render(p, 156, 156);
       canvases[i].getContext('2d').drawImage(thumbRenderer.canvas, 0, 0);
@@ -468,13 +521,84 @@ async function renderPresets() {
   }
 }
 
-function applyPreset(i, row) {
+function longPress(el, fn) {
+  let t;
+  el.addEventListener('pointerdown', () => { t = setTimeout(fn, 550); });
+  ['pointerup', 'pointerleave', 'pointercancel', 'pointermove'].forEach((ev) =>
+    el.addEventListener(ev, (e) => { if (ev !== 'pointermove' || e.movementX || e.movementY) clearTimeout(t); }));
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+function showSaveForm() {
+  const form = $('#saveForm');
+  const input = form.querySelector('input');
+  const [ok, cancel] = form.querySelectorAll('button');
+  if (!Object.keys(toneOf(params)).length) {
+    toast('אין עדיין עריכה לשמור, כוונן קודם את האור והצבע');
+    return;
+  }
+  form.hidden = false;
+  input.value = 'שלי ' + (userPresets().length + 1);
+  input.focus();
+  input.select();
+  const save = () => {
+    const name = input.value.trim() || 'שלי';
+    const id = Date.now().toString(36);
+    store.set('luma.presets', [{ id, name, p: toneOf(params) }, ...userPresets()]);
+    activePreset = 'u' + id;
+    toast(`הפילטר "${name}" נשמר`);
+    renderPanel();
+  };
+  ok.onclick = save;
+  input.onkeydown = (e) => { if (e.key === 'Enter') save(); };
+  cancel.onclick = () => { form.hidden = true; };
+}
+
+function deletePreset(pr) {
+  if (!confirm(`למחוק את הפילטר "${pr.name}"?`)) return;
+  store.set('luma.presets', userPresets().filter((u) => 'u' + u.id !== pr.id));
+  if (activePreset === pr.id) activePreset = 'b0';
+  renderPanel();
+}
+
+function applyPreset(pr, row) {
   const keep = Object.fromEntries([...GEO_KEYS, 'masks'].map((k) => [k, params[k]]));
-  params = { ...freshParams(), ...PRESETS[i].p, ...keep };
-  activePreset = i;
-  [...row.children].forEach((b, j) => b.classList.toggle('active', j === i));
+  params = { ...freshParams(), ...pr.p, ...keep };
+  activePreset = pr.id;
+  [...row.children].forEach((b) => b.classList.toggle('active', b.dataset.id === pr.id));
   scheduleRender();
   commit();
+}
+
+function copyEdits() {
+  const masks = Object.fromEntries(MASK_TYPES.filter((t) => params.masks[t]).map((t) => [t, params.masks[t]]));
+  store.set('luma.clipboard', { tone: toneOf(params), masks });
+  toast('העריכה הועתקה. פתח תמונה אחרת ולחץ "הדבק עריכה"');
+  renderPanel();
+}
+
+async function pasteEdits() {
+  const clip = store.get('luma.clipboard', null);
+  if (!clip) return;
+  const keep = Object.fromEntries(GEO_KEYS.map((k) => [k, params[k]]));
+  params = { ...freshParams(), ...clip.tone, ...keep };
+  activePreset = 'b0';
+  const wanted = Object.keys(clip.masks || {});
+  if (wanted.length) {
+    toast('מזהה שמיים ואנשים בתמונה…');
+    try {
+      if (!maskData) { if (!detecting) detecting = runDetection(); await detecting; }
+      for (const t of wanted) if (maskData.found[t]) params.masks[t] = { ...MASK_DEFAULTS, ...clip.masks[t] };
+    } catch (e) {
+      console.error(e);
+      detecting = null;
+      toast('לא הצלחתי להדביק את המסכות');
+    }
+  }
+  toast('העריכה הודבקה');
+  commit();
+  renderPanel();
+  scheduleRender();
 }
 
 // ---------- masks (sky / people) ----------
@@ -740,15 +864,153 @@ function setCompare(on) {
   scheduleRender();
 }
 
-const holding = new Set();
+// ---------- stage gestures: pinch / double-tap zoom, pan, hold to compare ----------
+// zoom.cx / zoom.cy: centre of the visible window, in output uv (0..1)
+const zoom = { s: 1, cx: 0.5, cy: 0.5 };
+const ZMAX = 8;
+
+// When the user zooms in, swap the preview texture for a sharper one once.
+async function ensureHiRes() {
+  if (!source || source.hiLoading) return;
+  source.hiLoading = true;
+  const forSource = source;
+  const max = Math.min(renderer.maxTex, 4096);
+  if (Math.max(source.full.width, source.full.height) <= Math.max(source.preview.width, source.preview.height)) return;
+  const hi = await fitBitmap(source.full, max);
+  if (forSource !== source) return;
+  renderer.setImage(hi, source.blur);
+  if (maskData) renderer.setMask(maskData);
+  scheduleRender();
+}
+
+function zoomWindow() {
+  if (zoom.s <= 1.001) return null;
+  if (zoom.s > 1.4 && source && !source.hiLoading) ensureHiRes();
+  const w = 1 / zoom.s;
+  zoom.cx = Math.min(1 - w / 2, Math.max(w / 2, zoom.cx));
+  zoom.cy = Math.min(1 - w / 2, Math.max(w / 2, zoom.cy));
+  return { x: zoom.cx - w / 2, y: zoom.cy - w / 2, w, h: w };
+}
+
+function resetZoom() {
+  zoom.s = 1; zoom.cx = zoom.cy = 0.5;
+  showZoomBadge();
+}
+
+let zoomBadgeTimer;
+function showZoomBadge() {
+  const zb = $('#zoomBadge');
+  zb.textContent = Math.round(zoom.s * 100) + '%';
+  zb.classList.toggle('show', zoom.s > 1.001);
+  clearTimeout(zoomBadgeTimer);
+  zoomBadgeTimer = setTimeout(() => zb.classList.remove('show'), 1200);
+}
+
+// zoom to `ns`, keeping the picture point under canvas position (fx, fy) in place
+function zoomAt(ns, fx, fy, base = zoomWindow() || { x: 0, y: 0, w: 1, h: 1 }) {
+  const px = base.x + fx * base.w;
+  const py = base.y + fy * base.h;
+  zoom.s = Math.min(ZMAX, Math.max(1, ns));
+  const w = 1 / zoom.s;
+  zoom.cx = px - fx * w + w / 2;
+  zoom.cy = py - fy * w + w / 2;
+  zoomWindow();
+  showZoomBadge();
+  scheduleRender();
+}
+
+const pts = new Map();
+let gesture = null; // { type: 'pan' | 'pinch', ... }
+let holdTimer = null;
+let lastTap = { t: 0, x: 0, y: 0 };
+
+function canvasFrac(x, y) {
+  const r = view.getBoundingClientRect();
+  return { fx: Math.min(1, Math.max(0, (x - r.left) / r.width)), fy: Math.min(1, Math.max(0, (y - r.top) / r.height)) };
+}
+
 stage.addEventListener('pointerdown', (e) => {
   if (!source || activeTab === 'crop' || !wrap.contains(e.target)) return;
-  holding.add(e.pointerId);
-  setCompare(true);
+  stage.setPointerCapture(e.pointerId);
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: Date.now() });
+  clearTimeout(holdTimer);
+  if (pts.size === 1) {
+    gesture = { type: 'pan', win: zoomWindow(), moved: false };
+    // hold still to see the original
+    holdTimer = setTimeout(() => { if (gesture && !gesture.moved && pts.size === 1) setCompare(true); }, 140);
+  } else if (pts.size === 2) {
+    setCompare(false);
+    const [p1, p2] = [...pts.values()];
+    const m = canvasFrac((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+    gesture = { type: 'pinch', d0: Math.hypot(p1.x - p2.x, p1.y - p2.y), s0: zoom.s, win: zoomWindow() || { x: 0, y: 0, w: 1, h: 1 }, m0: m };
+  }
 });
-const release = (e) => { if (holding.delete(e.pointerId) && !holding.size) setCompare(false); };
-stage.addEventListener('pointerup', release);
-stage.addEventListener('pointercancel', release);
+
+stage.addEventListener('pointermove', (e) => {
+  const p = pts.get(e.pointerId);
+  if (!p || !gesture) return;
+  p.x = e.clientX; p.y = e.clientY;
+  if (gesture.type === 'pinch' && pts.size >= 2) {
+    const [p1, p2] = [...pts.values()];
+    const d = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    const m = canvasFrac((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+    // keep the point that was under the fingers' midpoint under the midpoint
+    const g = gesture;
+    const px = g.win.x + g.m0.fx * g.win.w;
+    const py = g.win.y + g.m0.fy * g.win.h;
+    zoom.s = Math.min(ZMAX, Math.max(1, (g.s0 * d) / g.d0));
+    const w = 1 / zoom.s;
+    zoom.cx = px - m.fx * w + w / 2;
+    zoom.cy = py - m.fy * w + w / 2;
+    zoomWindow();
+    showZoomBadge();
+    scheduleRender();
+  } else if (gesture.type === 'pan') {
+    if (Math.hypot(p.x - p.x0, p.y - p.y0) > 6) gesture.moved = true;
+    if (gesture.moved) setCompare(false);
+    if (gesture.moved && gesture.win) {
+      const r = view.getBoundingClientRect();
+      zoom.cx = gesture.win.x + gesture.win.w / 2 - ((p.x - p.x0) / r.width) * gesture.win.w;
+      zoom.cy = gesture.win.y + gesture.win.h / 2 - ((p.y - p.y0) / r.height) * gesture.win.h;
+      zoomWindow();
+      scheduleRender();
+    }
+  }
+});
+
+function endStagePointer(e) {
+  const p = pts.get(e.pointerId);
+  if (!p) return;
+  pts.delete(e.pointerId);
+  clearTimeout(holdTimer);
+  setCompare(false);
+  if (gesture?.type === 'pan' && !gesture.moved && Date.now() - p.t0 < 250 && e.type === 'pointerup') {
+    // double tap: zoom in to 3x at the tap, or back out
+    const now = Date.now();
+    if (now - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) {
+      if (zoom.s > 1.001) { resetZoom(); scheduleRender(); } else {
+        const f = canvasFrac(p.x, p.y);
+        zoomAt(3, f.fx, f.fy);
+      }
+      lastTap.t = 0;
+    } else lastTap = { t: now, x: p.x, y: p.y };
+  }
+  if (pts.size === 1) {
+    // one finger left after a pinch: continue as a pan from here
+    const [q] = pts.values();
+    q.x0 = q.x; q.y0 = q.y;
+    gesture = { type: 'pan', win: zoomWindow(), moved: true };
+  } else if (!pts.size) gesture = null;
+}
+stage.addEventListener('pointerup', endStagePointer);
+stage.addEventListener('pointercancel', endStagePointer);
+
+stage.addEventListener('wheel', (e) => {
+  if (!source || activeTab === 'crop') return;
+  e.preventDefault();
+  const f = canvasFrac(e.clientX, e.clientY);
+  zoomAt(zoom.s * Math.exp(-e.deltaY * 0.0015), f.fx, f.fy);
+}, { passive: false });
 
 const cmp = $('#btnCompare');
 cmp.addEventListener('pointerdown', () => setCompare(true));
@@ -764,7 +1026,7 @@ function exportSize() {
   const s = Math.min(1, Math.min(EXPORT_MAX, renderer.maxTex) / Math.max(full.width, full.height));
   const fw = Math.round(full.width * s);
   const fh = Math.round(full.height * s);
-  const k = fw / source.preview.width;
+  const k = fw / renderer.srcW;
   const { w, h } = renderer.outputSize(params);
   return { fw, fh, w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
 }
@@ -790,8 +1052,9 @@ async function renderExport() {
     r.setImage(img, source.blur);
     if (maskData) r.setMask(maskData);
     r.render(params, w, h);
-    return await new Promise((res, rej) =>
+    const blob = await new Promise((res, rej) =>
       canvas.toBlob((b) => (b ? res(b) : rej(new Error('toBlob failed'))), 'image/jpeg', quality.value / 100));
+    return withExif(blob, source.exif, w, h);
   } finally {
     r.dispose();
   }

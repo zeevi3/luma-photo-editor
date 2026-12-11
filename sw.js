@@ -1,6 +1,6 @@
 // Offline support: answer from the network when possible, fall back to the cache.
-const CACHE = 'luma-v4';
-const SHELL = ['./', 'index.html', 'style.css', 'js/app.js', 'js/engine.js', 'js/segment.js',
+const CACHE = 'luma-v5';
+const SHELL = ['./', 'index.html', 'style.css', 'js/app.js', 'js/engine.js', 'js/segment.js', 'js/exif.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

@@ -53,6 +53,7 @@ uniform float uTemp, uTint;
 // C = dehaze, invert, enabled, -
 uniform vec4 uMA0, uMB0, uMC0, uMA1, uMB1, uMC1;
 uniform float uShowMask;
+uniform vec4 uWin; // visible part of the output (zoomed preview)
 uniform float uVibrance, uSaturation;
 uniform vec3 uShTint, uHiTint;
 uniform float uBalance;
@@ -75,7 +76,8 @@ float hash(vec2 p) {
 }
 
 void main() {
-  vec2 suv = (uXform * vec3(vUV, 1.0)).xy;
+  vec2 ouv = uWin.xy + vUV * uWin.zw;
+  vec2 suv = (uXform * vec3(ouv, 1.0)).xy;
   if (suv.x < 0.0 || suv.y < 0.0 || suv.x > 1.0 || suv.y > 1.0) {
     gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
     return;
@@ -163,7 +165,7 @@ void main() {
 
   // Vignette, measured in an aspect-correct ellipse.
   if (uVignette != 0.0) {
-    vec2 d = (vUV - 0.5) * vec2(uAspect, 1.0) / max(uAspect, 1.0) * 2.0;
+    vec2 d = (ouv - 0.5) * vec2(uAspect, 1.0) / max(uAspect, 1.0) * 2.0;
     float r = length(d);
     float v = smoothstep(0.45, 1.35, r);
     c *= 1.0 + uVignette * v * (uVignette < 0.0 ? 0.9 : 0.6);
@@ -172,7 +174,7 @@ void main() {
 
   // Film grain, sized relative to the picture so preview matches export.
   if (uGrain > 0.0) {
-    vec2 gp = floor(vUV * vec2(uAspect, 1.0) * 900.0);
+    vec2 gp = floor(ouv * vec2(uAspect, 1.0) * 900.0);
     float n = hash(gp) + hash(gp + 17.3) - 1.0;
     c += n * uGrain * 0.12;
   }
@@ -240,6 +242,7 @@ export function fitCrop(ratio, va, cx = 0.5, cy = 0.5) {
 const FULL = { x: 0, y: 0, w: 1, h: 1 };
 
 function buildXform(p, srcW, srcH, full) {
+  // maps output uv (0..1 over the whole cropped picture) to source uv
   const g = viewGeometry(p, srcW, srcH);
   const cr = full ? FULL : p.crop;
   const cos = Math.cos(g.th);
@@ -351,7 +354,7 @@ export class Renderer {
     return { w: x.w, h: x.h, a: x.a };
   }
 
-  render(p, w, h, { bypass = false, full = false, showMask = -1 } = {}) {
+  render(p, w, h, { bypass = false, full = false, showMask = -1, win = null } = {}) {
     const gl = this.gl;
     const c = this.canvas;
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
@@ -363,6 +366,8 @@ export class Renderer {
     gl.uniform1f(U.uAspect, xf.a);
     gl.uniform1f(U.uBypass, bypass ? 1 : 0);
     gl.uniform1f(U.uShowMask, showMask);
+    const wv = win || { x: 0, y: 0, w: 1, h: 1 };
+    gl.uniform4f(U.uWin, wv.x, wv.y, wv.w, wv.h);
 
     MASK_TYPES.forEach((type, i) => {
       const m = p.masks?.[type];
