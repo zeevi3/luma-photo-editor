@@ -349,12 +349,55 @@ function makeSlider(s, target = () => params, defaults = DEFAULTS) {
     paintTrack(input, s, v);
   };
   sync();
+  // keyboard / accessibility path
   input.addEventListener('input', () => {
     target()[s.key] = parseFloat(input.value);
     sync();
     scheduleRender();
   });
   input.addEventListener('change', commit);
+
+  // Touch: the slider only reacts to a sideways drag, and moves relative to
+  // where the finger started, so tapping or scrolling the list never changes
+  // a value. A vertical move is left to the browser to scroll the panel.
+  let g = null;
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.slider-head') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    g = { id: e.pointerId, x: e.clientX, y: e.clientY, v: target()[s.key], active: false };
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!g || e.pointerId !== g.id) return;
+    const dx = e.clientX - g.x;
+    const dy = e.clientY - g.y;
+    if (!g.active) {
+      if (Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) { g = null; return; }
+      if (Math.abs(dx) < 8) return;
+      g.active = true;
+      g.x = e.clientX;
+      el.setPointerCapture(e.pointerId);
+      el.classList.add('dragging');
+      return;
+    }
+    const range = s.max - s.min;
+    let v = g.v + ((e.clientX - g.x) / input.getBoundingClientRect().width) * range;
+    const def = defaults[s.key];
+    if (!s.neutral && Math.abs(v - def) < range * 0.015) v = def; // gentle snap to the default
+    v = Math.min(s.max, Math.max(s.min, Math.round(v / s.step) * s.step));
+    v = parseFloat(v.toFixed(4));
+    if (v !== target()[s.key]) {
+      target()[s.key] = v;
+      sync();
+      scheduleRender();
+    }
+  });
+  const end = (e) => {
+    if (!g || e.pointerId !== g.id) return;
+    if (g.active) commit();
+    g = null;
+    el.classList.remove('dragging');
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
   let last = 0;
   el.querySelector('.slider-head').addEventListener('pointerup', () => {
     const now = Date.now();

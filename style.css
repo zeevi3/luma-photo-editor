@@ -147,7 +147,10 @@ svg .fill { fill: currentColor; stroke: none; }
   margin: 12px 0 2px;
 }
 
-.slider { padding: 8px 0 4px; }
+.slider { padding: 8px 0 4px; touch-action: pan-y; cursor: ew-resize; }
+.slider input[type=range] { pointer-events: none; }
+.slider.dragging input[type=range]::-webkit-slider-thumb { transform: scale(1.15); }
+.slider.dragging .slider-head .val { color: var(--accent); }
 .slider-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; margin-bottom: 6px; }
 .slider-head .val { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 44px; text-align: left; direction: ltr; }
 .slider.changed .slider-head .name { color: var(--text); }
@@ -169,7 +172,6 @@ input[type=range]::-webkit-slider-thumb {
   background: #f4f4f6; border: 0; box-shadow: 0 1px 6px rgba(0,0,0,.5);
 }
 input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: #f4f4f6; border: 0; }
-input[type=range]:active::-webkit-slider-thumb { transform: scale(1.12); }
 
 /* presets */
 .presets { display: flex; gap: 10px; overflow-x: auto; padding: 10px 2px 6px; scrollbar-width: none; }
